@@ -132,3 +132,15 @@ PRODUCTS = [
  "Băutura răcoritoare clasică, bună rece lângă pizza, grătar sau la petreceri. Sticlă mare de 1,25 L.\n🍃 Arome: cola clasică, caramel, vanilie, citrice și un strop de scorțișoară.",
  20,12,None,None,"drinks",None),
 ]
+
+# ---------------- POZE ----------------
+# Linkuri directe către poze (găsite pe wine.md). Pentru celelalte produse poți:
+#  - adăuga aici o pereche  "Nume exact produs": "https://link-direct-la-poza.jpg"
+#  - sau trimite poza botului, cu descrierea  /foto ID  (ID-ul îl vezi în /stoc sau /cauta)
+PHOTOS = {
+ "Vinăria din Vale Vintage Saperavi": "https://wine.md/assets/images/products/897/vinariadinvalesaperavi.png",
+ "Radacini Vero di Moscato Alb": "https://wine.md/assets/images/products/3256/small/radacinivinverodimoscatoalb.jpg",
+ "Radacini Vero di Moscato Rosé": "https://wine.md/assets/images/products/3255/small/radacinivinverodimoscatorose.jpg",
+ "Radacini Blanc de Blanc": "https://wine.md/assets/images/products/2852/small/radaciniblancdeblancsbrut.jpg",
+}
+PRODUCTS = [p[:4] + (PHOTOS.get(p[0], p[4]),) + p[5:] for p in PRODUCTS]
