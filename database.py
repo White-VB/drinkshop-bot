@@ -1,5 +1,8 @@
-import os, asyncpg
+import os, json, asyncpg
 _pool=None
+
+COLS="id,name,description,price,quantity,photo,award,category,subcategory"
+
 async def init_db(products):
     global _pool
     _pool=await asyncpg.create_pool(os.environ["DATABASE_URL"])
@@ -10,24 +13,172 @@ async def init_db(products):
         await c.execute("""CREATE TABLE IF NOT EXISTS orders(
           id BIGSERIAL PRIMARY KEY,user_id BIGINT,username TEXT,details TEXT,items TEXT,total NUMERIC,
           created_at TIMESTAMPTZ DEFAULT NOW())""")
-        count=await c.fetchval("SELECT COUNT(*) FROM products")
-        if count==0:
-            for p in products:
+        await c.execute("""CREATE TABLE IF NOT EXISTS users(
+          user_id BIGINT PRIMARY KEY,username TEXT,first_seen TIMESTAMPTZ DEFAULT NOW())""")
+        # Migrare: coloane noi (sigur de rulat de mai multe ori)
+        await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'nou'")
+        await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_json JSONB")
+        await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ")
+        await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT FALSE")
+        # Sincronizare produse din products.py:
+        #  - produs existent (același nume): actualizează descrierea, premiul, categoria, subcategoria;
+        #    poza se completează doar dacă produsul nu are deja una (pozele setate cu /foto nu se pierd)
+        #    PREȚUL și STOCUL din bază NU se ating (le gestionezi din /stock, /adauga și /price)
+        #  - produs nou: se inserează cu prețul și stocul din fișier
+        for name,desc,price,qty,photo,award,cat,sub in products:
+            row=await c.fetchrow("SELECT id FROM products WHERE name=$1",name)
+            if row:
+                await c.execute("""UPDATE products SET description=$2,award=$3,category=$4,subcategory=$5,
+                  photo=COALESCE(photo,$6) WHERE id=$1""",row["id"],desc,award,cat,sub,photo)
+            else:
                 await c.execute("""INSERT INTO products(name,description,price,quantity,photo,award,category,subcategory)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",*p)
+                  VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",name,desc,price,qty,photo,award,cat,sub)
+
+# ---------- Utilizatori ----------
+async def upsert_user(uid,username):
+    async with _pool.acquire() as c:
+        await c.execute("""INSERT INTO users(user_id,username) VALUES($1,$2)
+          ON CONFLICT (user_id) DO UPDATE SET username=EXCLUDED.username""",uid,username or "")
+
+async def all_user_ids():
+    async with _pool.acquire() as c:
+        return [r["user_id"] for r in await c.fetch("SELECT user_id FROM users")]
+
+async def user_stats():
+    async with _pool.acquire() as c:
+        total=await c.fetchval("SELECT COUNT(*) FROM users")
+        buyers=await c.fetchval("SELECT COUNT(DISTINCT user_id) FROM orders WHERE status='confirmat'")
+        repeat=await c.fetchval("SELECT COUNT(*) FROM (SELECT user_id FROM orders WHERE status='confirmat' GROUP BY user_id HAVING COUNT(*)>1) t")
+    return total,buyers,repeat
+
+# ---------- Produse ----------
 async def list_products(cat,sub=None):
     async with _pool.acquire() as c:
-        if sub: rows=await c.fetch("SELECT id,name,description,price,quantity,photo,award,category,subcategory FROM products WHERE category=$1 AND subcategory=$2 AND quantity>0 ORDER BY name",cat,sub)
-        else: rows=await c.fetch("SELECT id,name,description,price,quantity,photo,award,category,subcategory FROM products WHERE category=$1 AND quantity>0 ORDER BY name",cat)
+        if sub: rows=await c.fetch(f"SELECT {COLS} FROM products WHERE category=$1 AND subcategory=$2 AND quantity>0 ORDER BY name",cat,sub)
+        else: rows=await c.fetch(f"SELECT {COLS} FROM products WHERE category=$1 AND quantity>0 ORDER BY name",cat)
     return [tuple(r) for r in rows]
+
+async def list_all_products():
+    async with _pool.acquire() as c:
+        rows=await c.fetch(f"""SELECT {COLS} FROM products ORDER BY
+          CASE category WHEN 'sparkling' THEN 1 WHEN 'wine' THEN 2 ELSE 3 END, subcategory NULLS LAST, name""")
+    return [tuple(r) for r in rows]
+
 async def get_product(pid):
     async with _pool.acquire() as c:
-        r=await c.fetchrow("SELECT id,name,description,price,quantity,photo,award,category,subcategory FROM products WHERE id=$1",pid)
+        r=await c.fetchrow(f"SELECT {COLS} FROM products WHERE id=$1",pid)
     return tuple(r) if r else None
-async def create_order(uid,username,details,items,total):
+
+async def search_products(text):
     async with _pool.acquire() as c:
-        return await c.fetchval("INSERT INTO orders(user_id,username,details,items,total) VALUES($1,$2,$3,$4,$5) RETURNING id",uid,username,details,"\n".join(items),total)
+        rows=await c.fetch(f"SELECT {COLS} FROM products WHERE name ILIKE $1 ORDER BY name LIMIT 20",f"%{text}%")
+    return [tuple(r) for r in rows]
+
+async def low_stock(limit=5):
+    async with _pool.acquire() as c:
+        rows=await c.fetch(f"SELECT {COLS} FROM products WHERE quantity<=$1 ORDER BY quantity,name",limit)
+    return [tuple(r) for r in rows]
+
 async def set_stock(pid,qty):
     async with _pool.acquire() as c: await c.execute("UPDATE products SET quantity=$2 WHERE id=$1",pid,qty)
+
+async def add_stock(pid,delta):
+    async with _pool.acquire() as c:
+        r=await c.fetchrow("UPDATE products SET quantity=GREATEST(quantity+$2,0) WHERE id=$1 RETURNING name,quantity",pid,delta)
+    return (r["name"],r["quantity"]) if r else None
+
 async def set_price(pid,price):
     async with _pool.acquire() as c: await c.execute("UPDATE products SET price=$2 WHERE id=$1",pid,price)
+
+async def set_photo(pid,photo):
+    async with _pool.acquire() as c: await c.execute("UPDATE products SET photo=$2 WHERE id=$1",pid,photo)
+
+# ---------- Comenzi ----------
+def _items(v):
+    if not v: return []
+    return json.loads(v) if isinstance(v,str) else v
+
+async def create_order(uid,username,details,lines,total,items):
+    async with _pool.acquire() as c:
+        return await c.fetchval(
+          "INSERT INTO orders(user_id,username,details,items,total,items_json) VALUES($1,$2,$3,$4,$5,$6::jsonb) RETURNING id",
+          uid,username,details,"\n".join(lines),total,json.dumps(items))
+
+async def confirm_order(oid):
+    """Confirmă comanda și scade stocul. Returnează (rezultat, comandă, avertismente)."""
+    async with _pool.acquire() as c:
+        async with c.transaction():
+            o=await c.fetchrow("SELECT id,user_id,total,items_json,status FROM orders WHERE id=$1 FOR UPDATE",oid)
+            if not o: return "missing",None,[]
+            if o["status"]!="nou": return "already",o,[]
+            warns=[]
+            for it in _items(o["items_json"]):
+                r=await c.fetchrow("SELECT quantity FROM products WHERE id=$1 FOR UPDATE",it["id"])
+                if r is None: continue
+                if r["quantity"]<it["qty"]:
+                    warns.append(f"{it['name']}: în stoc {r['quantity']}, comandat {it['qty']}")
+                await c.execute("UPDATE products SET quantity=GREATEST(quantity-$2,0) WHERE id=$1",it["id"],it["qty"])
+            await c.execute("UPDATE orders SET status='confirmat',confirmed_at=NOW() WHERE id=$1",oid)
+    return "ok",o,warns
+
+async def reject_order(oid):
+    async with _pool.acquire() as c:
+        return await c.fetchval("UPDATE orders SET status='respins' WHERE id=$1 AND status='nou' RETURNING user_id",oid)
+
+async def cancel_order(oid):
+    """Anulează o comandă confirmată (ex. clientul a refuzat la livrare) și readuce produsele în stoc."""
+    async with _pool.acquire() as c:
+        async with c.transaction():
+            o=await c.fetchrow("SELECT id,user_id,status,settled,items_json,total FROM orders WHERE id=$1 FOR UPDATE",oid)
+            if not o: return "missing",None
+            if o["status"]!="confirmat": return "notconfirmed",o
+            if o["settled"]: return "settled",o
+            for it in _items(o["items_json"]):
+                await c.execute("UPDATE products SET quantity=quantity+$2 WHERE id=$1",it["id"],it["qty"])
+            await c.execute("UPDATE orders SET status='anulat' WHERE id=$1",oid)
+    return "ok",o
+
+async def pending_orders():
+    async with _pool.acquire() as c:
+        rows=await c.fetch("""SELECT id,items,total,details FROM orders
+          WHERE status='nou' AND items_json IS NOT NULL ORDER BY id""")
+    return [tuple(r) for r in rows]
+
+async def pending_count():
+    async with _pool.acquire() as c:
+        return await c.fetchval("SELECT COUNT(*) FROM orders WHERE status='nou' AND items_json IS NOT NULL")
+
+async def recent_orders(limit=15):
+    async with _pool.acquire() as c:
+        rows=await c.fetch("SELECT id,status,total,username,created_at,settled FROM orders ORDER BY id DESC LIMIT $1",limit)
+    return [tuple(r) for r in rows]
+
+async def unsettled_orders():
+    async with _pool.acquire() as c:
+        rows=await c.fetch("""SELECT id,items_json,total,confirmed_at FROM orders
+          WHERE status='confirmat' AND settled=FALSE ORDER BY confirmed_at""")
+    return [(r["id"],_items(r["items_json"]),r["total"],r["confirmed_at"]) for r in rows]
+
+async def mark_settled(cutoff_ts):
+    async with _pool.acquire() as c:
+        rows=await c.fetch("""UPDATE orders SET settled=TRUE WHERE status='confirmat' AND settled=FALSE
+          AND confirmed_at <= to_timestamp($1::double precision) RETURNING id""",float(cutoff_ts))
+    return len(rows)
+
+async def sales_orders(days):
+    """Comenzi confirmate: days=0 -> azi (ora Moldovei), altfel ultimele N zile."""
+    async with _pool.acquire() as c:
+        if days<=0:
+            rows=await c.fetch("""SELECT id,items_json,total,confirmed_at FROM orders WHERE status='confirmat'
+              AND confirmed_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/Chisinau') AT TIME ZONE 'Europe/Chisinau')
+              ORDER BY confirmed_at""")
+        else:
+            rows=await c.fetch("""SELECT id,items_json,total,confirmed_at FROM orders WHERE status='confirmat'
+              AND confirmed_at >= NOW() - make_interval(days => $1) ORDER BY confirmed_at""",days)
+    return [(r["id"],_items(r["items_json"]),r["total"],r["confirmed_at"]) for r in rows]
+
+async def export_orders():
+    async with _pool.acquire() as c:
+        rows=await c.fetch("""SELECT id,created_at,status,settled,username,details,items,total,confirmed_at
+          FROM orders ORDER BY id""")
+    return [tuple(r) for r in rows]
