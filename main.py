@@ -10,7 +10,7 @@ from telegram.ext import (
 
 from database import (
     init_db, list_products, get_product, create_order, set_stock, set_price,
-    add_product, set_photo, upsert_user, unread_support_messages,
+    add_product, set_photo, update_product_field, delete_product, upsert_user, unread_support_messages,
     save_support_message, mark_support_replied, pending_orders,
 )
 from products import PRODUCTS
@@ -30,6 +30,20 @@ SUBCATS = {
     "sparkling": {"Brut": "Brut", "Demisec": "Demisec", "Dulce": "Dulce"},
     "wine": {"Alb": "Alb", "Roșu": "Roșu"},
 }
+
+
+def normalize_category(value: str):
+    """Acceptă codurile interne și denumirile uzuale în română."""
+    import unicodedata
+    raw = (value or "").strip().lower()
+    normalized = "".join(ch for ch in unicodedata.normalize("NFD", raw) if unicodedata.category(ch) != "Mn")
+    aliases = {
+        "sparkling": "sparkling", "spumant": "sparkling", "🥂 spumant": "sparkling",
+        "wine": "wine", "vin": "wine", "🍷 vin": "wine",
+        "spirits": "spirits", "tarii": "spirits", "🥃 tarii": "spirits",
+        "drinks": "drinks", "bauturi": "drinks", "🥤 bauturi": "drinks",
+    }
+    return aliases.get(normalized)
 
 
 def is_admin(update: Update) -> bool:
@@ -184,37 +198,61 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
 
+    if is_admin(update) and context.user_data.get("delete_product_id"):
+        pid = context.user_data["delete_product_id"]
+        answer = (msg.text or "").strip()
+        if answer.lower() in ("anuleaza", "anulează", "nu"):
+            context.user_data.pop("delete_product_id", None)
+            await msg.reply_text("Ștergerea a fost anulată.")
+            return
+        if answer == f"ȘTERGE {pid}" or answer == f"STERGE {pid}":
+            result = await delete_product(pid)
+            context.user_data.pop("delete_product_id", None)
+            await msg.reply_text(f"✅ Produsul #{pid} a fost șters." if result else "Produsul nu mai există.")
+            return
+        await msg.reply_text(f"Pentru confirmare scrie exact: ȘTERGE {pid} sau ANULEAZĂ pentru anulare.")
+        return
+
     # Dialog de adăugare produs pornit de administrator prin /add.
     if is_admin(update) and context.user_data.get("add_product_step"):
         step = context.user_data["add_product_step"]
         value = (msg.text or "").strip()
         draft = context.user_data.setdefault("new_product", {})
-        fields = {
-            "name": ("name", "Trimite descrierea produsului."),
-            "description": ("description", "Trimite prețul în lei (număr)."),
-            "price": ("price", "Trimite cantitatea în stoc (număr întreg)."),
-            "quantity": ("quantity", "Alege categoria: sparkling, wine, spirits sau drinks."),
-            "category": ("category", "Trimite subcategoria sau scrie - dacă nu are."),
-            "subcategory": ("subcategory", "Trimite premiul/distincția sau scrie - dacă nu are."),
-        }
         try:
-            if step == "price":
-                draft["price"] = Decimal(value.replace(",", "."))
+            if step == "name":
+                if not value: raise ValueError
+                draft["name"] = value
+                context.user_data["add_product_step"] = "description"
+                await msg.reply_text("2/7: Trimite descrierea produsului.")
+            elif step == "description":
+                if not value: raise ValueError
+                draft["description"] = value
+                context.user_data["add_product_step"] = "price"
+                await msg.reply_text("3/7: Trimite prețul în lei (ex.: 75 sau 75.50).")
+            elif step == "price":
+                price = Decimal(value.replace(",", "."))
+                if price <= 0: raise ValueError
+                draft["price"] = price
                 context.user_data["add_product_step"] = "quantity"
+                await msg.reply_text("4/7: Trimite cantitatea în stoc (număr întreg, inclusiv 0).")
             elif step == "quantity":
-                draft["quantity"] = int(value)
-                if draft["quantity"] < 0:
-                    raise ValueError
+                qty = int(value)
+                if qty < 0: raise ValueError
+                draft["quantity"] = qty
                 context.user_data["add_product_step"] = "category"
+                await msg.reply_text("5/7: Alege categoria: sparkling (Spumant), wine (Vin), spirits (Tării) sau drinks (Băuturi). Poți scrie și denumirea în română.")
             elif step == "category":
-                if value not in CATEGORIES:
-                    await msg.reply_text("Categorie invalidă. Folosește: sparkling, wine, spirits sau drinks.")
+                category = normalize_category(value)
+                if not category:
+                    await msg.reply_text("Categorie invalidă. Scrie: Spumant, Vin, Tării sau Băuturi (ori sparkling, wine, spirits, drinks).")
                     return
-                draft["category"] = value
+                draft["category"] = category
                 context.user_data["add_product_step"] = "subcategory"
+                await msg.reply_text("6/7: Trimite subcategoria (ex.: Brut, Demisec, Dulce, Alb, Roșu) sau scrie - dacă nu are.")
             elif step == "subcategory":
                 draft["subcategory"] = None if value == "-" else value
                 context.user_data["add_product_step"] = "award"
+                await msg.reply_text("7/7: Trimite premiul/distincția produsului sau scrie - dacă nu are.")
             elif step == "award":
                 draft["award"] = None if value == "-" else value
                 product = await add_product(
@@ -223,21 +261,66 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 context.user_data.pop("add_product_step", None)
                 context.user_data.pop("new_product", None)
-                await msg.reply_text(f"Produs adăugat cu succes! ID: {product[0]} — {product[1]}\nPoți adăuga fotografia cu /foto {product[0]}.")
-                return
-            elif step == "name":
-                draft["name"] = value
-                context.user_data["add_product_step"] = "description"
-            elif step == "description":
-                draft["description"] = value
-                context.user_data["add_product_step"] = "price"
-            await msg.reply_text(fields.get(context.user_data["add_product_step"], (None, "Continuă."))[1])
+                await msg.reply_text(f"✅ Produs adăugat cu succes! ID: {product[0]} — {product[1]}\nPoți adăuga fotografia cu /foto {product[0]}.")
+            else:
+                context.user_data.pop("add_product_step", None)
+                context.user_data.pop("new_product", None)
+                await msg.reply_text("Procesul de adăugare a fost resetat. Pornește din nou cu /add.")
         except (ValueError, ArithmeticError):
-            await msg.reply_text("Valoare invalidă. Te rog încearcă din nou.")
+            await msg.reply_text("Valoare invalidă. Te rog încearcă din nou, respectând formatul indicat.")
         except Exception:
             log.exception("Nu am putut adăuga produsul")
             await msg.reply_text("A apărut o eroare la salvarea produsului. Verifică logurile Railway.")
         return
+
+    # Dialog de editare: /edit ID, apoi alegerea câmpului și valoarea nouă.
+    if is_admin(update) and context.user_data.get("edit_product_step"):
+        step = context.user_data["edit_product_step"]
+        value = (msg.text or "").strip()
+        pid = context.user_data.get("edit_product_id")
+        fields = {"1": "name", "2": "description", "3": "price", "4": "quantity", "5": "category", "6": "subcategory", "7": "award",
+                  "denumire": "name", "nume": "name", "descriere": "description", "pret": "price", "preț": "price", "cantitate": "quantity", "stoc": "quantity", "categorie": "category", "subcategorie": "subcategory", "premiu": "award"}
+        if step == "field":
+            field = fields.get(value.lower())
+            if not field:
+                await msg.reply_text("Alegere invalidă. Trimite un număr de la 1 la 7.")
+                return
+            context.user_data["edit_product_field"] = field
+            context.user_data["edit_product_step"] = "value"
+            prompts = {"name": "Trimite denumirea nouă:", "description": "Trimite descrierea nouă:", "price": "Trimite prețul nou (număr pozitiv):", "quantity": "Trimite stocul nou (număr întreg, minimum 0):", "category": "Trimite categoria: Spumant, Vin, Tării sau Băuturi (sau codul în engleză):", "subcategory": "Trimite subcategoria nouă sau - pentru a o goli:", "award": "Trimite premiul nou sau - pentru a-l goli:"}
+            await msg.reply_text(prompts[field])
+            return
+        if step == "value":
+            field = context.user_data.get("edit_product_field")
+            try:
+                if field == "price":
+                    value_to_save = Decimal(value.replace(",", "."))
+                    if value_to_save <= 0: raise ValueError
+                elif field == "quantity":
+                    value_to_save = int(value)
+                    if value_to_save < 0: raise ValueError
+                elif field == "category":
+                    value_to_save = normalize_category(value)
+                    if not value_to_save: raise ValueError
+                elif field in ("subcategory", "award"):
+                    value_to_save = None if value == "-" else value
+                else:
+                    if not value: raise ValueError
+                    value_to_save = value
+                result = await update_product_field(pid, field, value_to_save)
+                context.user_data.pop("edit_product_step", None)
+                context.user_data.pop("edit_product_id", None)
+                context.user_data.pop("edit_product_field", None)
+                if result:
+                    await msg.reply_text(f"✅ Produsul #{pid} a fost actualizat.\n{result[0]}: {result[1]}")
+                else:
+                    await msg.reply_text("Produsul nu mai există. Verifică ID-ul cu /stoc.")
+            except (ValueError, ArithmeticError):
+                await msg.reply_text("Valoare invalidă. Încearcă din nou conform indicației.")
+            except Exception:
+                log.exception("Eroare la editarea produsului")
+                await msg.reply_text("Nu am putut modifica produsul. Verifică Railway Logs.")
+            return
 
     if context.user_data.get("awaiting_support_message"):
         text = (msg.text or "").strip()
@@ -308,6 +391,8 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Administrare DRINKSHOP:\n"
         "/add — adaugă produs nou, pas cu pas\n"
+        "/edit ID — modifică un câmp al produsului\n"
+        "/delete ID — șterge produsul (cu confirmare)\n"
         "/foto ID — actualizează fotografia produsului\n"
         "/stock ID CANTITATE — setează stocul (ex.: /stock 1 25)\n"
         "/price ID PREȚ — setează prețul (ex.: /price 1 71)\n"
@@ -321,9 +406,61 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
+    context.user_data.pop("edit_product_step", None)
+    context.user_data.pop("delete_product_id", None)
     context.user_data["new_product"] = {}
     context.user_data["add_product_step"] = "name"
     await update.message.reply_text("Adăugare produs nou.\n1/7: Trimite numele exact al produsului.")
+
+
+async def edit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.message.reply_text("Comandă disponibilă doar administratorului.")
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Format: /edit ID\nExemplu: /edit 12")
+        return
+    try:
+        pid = int(context.args[0])
+        product = await get_product(pid)
+        if pid <= 0 or not product:
+            await update.message.reply_text("Nu există produs cu acest ID. Verifică /stoc.")
+            return
+        context.user_data.pop("add_product_step", None)
+        context.user_data.pop("new_product", None)
+        context.user_data.pop("delete_product_id", None)
+        context.user_data["edit_product_id"] = pid
+        context.user_data["edit_product_step"] = "field"
+        await update.message.reply_text(
+            f"✏️ Editare produs #{pid}: {product[1]}\n\nAlege ce dorești să modifici, trimite numărul:\n"
+            "1 — Denumire\n2 — Descriere\n3 — Preț\n4 — Cantitate\n5 — Categorie\n6 — Subcategorie\n7 — Premiu/distincție"
+        )
+    except ValueError:
+        await update.message.reply_text("Format: /edit ID")
+
+
+async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.message.reply_text("Comandă disponibilă doar administratorului.")
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Format: /delete ID\nExemplu: /delete 12")
+        return
+    try:
+        pid = int(context.args[0])
+        product = await get_product(pid)
+        if pid <= 0 or not product:
+            await update.message.reply_text("Nu există produs cu acest ID. Verifică /stoc.")
+            return
+        context.user_data.pop("add_product_step", None)
+        context.user_data.pop("new_product", None)
+        context.user_data.pop("edit_product_step", None)
+        context.user_data.pop("edit_product_id", None)
+        context.user_data.pop("edit_product_field", None)
+        context.user_data["delete_product_id"] = pid
+        await update.message.reply_text(f"⚠️ Confirmi ștergerea produsului #{pid} — {product[1]}?\nPentru confirmare scrie exact: ȘTERGE {pid}\nPentru anulare scrie: ANULEAZĂ")
+    except ValueError:
+        await update.message.reply_text("Format: /delete ID")
 
 
 async def photo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -477,6 +614,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin))
     app.add_handler(CommandHandler("add", add_cmd))
+    app.add_handler(CommandHandler("edit", edit_cmd))
+    app.add_handler(CommandHandler("delete", delete_cmd))
     app.add_handler(CommandHandler("foto", photo_cmd))
     app.add_handler(CommandHandler("stock", stock_cmd))
     app.add_handler(CommandHandler("price", price_cmd))

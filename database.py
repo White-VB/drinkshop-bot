@@ -18,21 +18,22 @@ async def init_db(products):
         await c.execute("""CREATE TABLE IF NOT EXISTS support_messages(
           id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL,username TEXT,message TEXT NOT NULL,
           created_at TIMESTAMPTZ DEFAULT NOW(),replied BOOLEAN NOT NULL DEFAULT FALSE)""")
+        # Reține produsele eliminate/redenumite, ca să nu fie reimportate din products.py la restart.
+        await c.execute("CREATE TABLE IF NOT EXISTS deleted_products(name TEXT PRIMARY KEY)")
         # Migrare: coloane noi (sigur de rulat de mai multe ori)
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'nou'")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_json JSONB")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT FALSE")
-        # Sincronizare produse din products.py:
-        #  - produs existent (același nume): actualizează descrierea, premiul, categoria, subcategoria;
-        #    poza se completează doar dacă produsul nu are deja una (pozele setate cu /foto nu se pierd)
-        #    PREȚUL și STOCUL din bază NU se ating (le gestionezi din /stock, /adauga și /price)
-        #  - produs nou: se inserează cu prețul și stocul din fișier
+        # Import inițial din products.py. Produsele deja existente nu sunt suprascrise:
+        # astfel modificările făcute cu /edit și ștergerile cu /delete rămân permanente.
         for name,desc,price,qty,photo,award,cat,sub in products:
+            deleted=await c.fetchval("SELECT 1 FROM deleted_products WHERE name=$1",name)
+            if deleted:
+                continue
             row=await c.fetchrow("SELECT id FROM products WHERE name=$1",name)
             if row:
-                await c.execute("""UPDATE products SET description=$2,award=$3,category=$4,subcategory=$5,
-                  photo=COALESCE(photo,$6) WHERE id=$1""",row["id"],desc,award,cat,sub,photo)
+                await c.execute("UPDATE products SET photo=COALESCE(photo,$2) WHERE id=$1",row["id"],photo)
             else:
                 await c.execute("""INSERT INTO products(name,description,price,quantity,photo,award,category,subcategory)
                   VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",name,desc,price,qty,photo,award,cat,sub)
@@ -96,6 +97,34 @@ async def set_price(pid,price):
     async with _pool.acquire() as c:
         r=await c.fetchrow("UPDATE products SET price=$2 WHERE id=$1 RETURNING name,price",pid,price)
     return (r["name"],r["price"]) if r else None
+
+async def update_product_field(pid,field,value):
+    """Actualizează un singur câmp permis și întoarce (nume_câmp, valoare)."""
+    allowed={"name":"name","description":"description","price":"price","quantity":"quantity",
+             "category":"category","subcategory":"subcategory","award":"award"}
+    column=allowed.get(field)
+    if not column:
+        raise ValueError("Câmp nepermis")
+    async with _pool.acquire() as c:
+        async with c.transaction():
+            old_name=await c.fetchval("SELECT name FROM products WHERE id=$1 FOR UPDATE",pid)
+            if old_name is None:
+                return None
+            row=await c.fetchrow(f"UPDATE products SET {column}=$2 WHERE id=$1 RETURNING name,{column}",pid,value)
+            if field == "name" and old_name != value:
+                await c.execute("INSERT INTO deleted_products(name) VALUES($1) ON CONFLICT DO NOTHING",old_name)
+    return (column,row[column]) if row else None
+
+
+async def delete_product(pid):
+    """Șterge produsul și împiedică reimportarea lui automată la restart."""
+    async with _pool.acquire() as c:
+        async with c.transaction():
+            row=await c.fetchrow("DELETE FROM products WHERE id=$1 RETURNING id,name",pid)
+            if row:
+                await c.execute("INSERT INTO deleted_products(name) VALUES($1) ON CONFLICT DO NOTHING",row["name"])
+    return bool(row)
+
 
 async def set_photo(pid,photo):
     async with _pool.acquire() as c: await c.execute("UPDATE products SET photo=$2 WHERE id=$1",pid,photo)
