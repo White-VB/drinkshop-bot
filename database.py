@@ -2,7 +2,6 @@ import os, json, asyncpg
 _pool=None
 
 COLS="id,name,description,price,quantity,photo,award,category,subcategory"
-EDIT_FIELDS={"nume":"name","descriere":"description","premiu":"award","categorie":"category","subcategorie":"subcategory"}
 
 async def init_db(products):
     global _pool
@@ -16,22 +15,24 @@ async def init_db(products):
           created_at TIMESTAMPTZ DEFAULT NOW())""")
         await c.execute("""CREATE TABLE IF NOT EXISTS users(
           user_id BIGINT PRIMARY KEY,username TEXT,first_seen TIMESTAMPTZ DEFAULT NOW())""")
-        # Migrări (sigur de rulat de mai multe ori)
+        await c.execute("""CREATE TABLE IF NOT EXISTS support_messages(
+          id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL,username TEXT,message TEXT NOT NULL,
+          created_at TIMESTAMPTZ DEFAULT NOW(),replied BOOLEAN NOT NULL DEFAULT FALSE)""")
+        # Migrare: coloane noi (sigur de rulat de mai multe ori)
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'nou'")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_json JSONB")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT FALSE")
-        await c.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS locked BOOLEAN NOT NULL DEFAULT FALSE")
         # Sincronizare produse din products.py:
-        #  - produs existent: se actualizează descrierea/premiul/categoria DOAR dacă nu a fost modificat din Telegram (locked)
-        #    poza se completează doar dacă produsul nu are deja una; PREȚUL și STOCUL nu se ating niciodată
-        #  - produs nou în fișier: se inserează
+        #  - produs existent (același nume): actualizează descrierea, premiul, categoria, subcategoria;
+        #    poza se completează doar dacă produsul nu are deja una (pozele setate cu /foto nu se pierd)
+        #    PREȚUL și STOCUL din bază NU se ating (le gestionezi din /stock, /adauga și /price)
+        #  - produs nou: se inserează cu prețul și stocul din fișier
         for name,desc,price,qty,photo,award,cat,sub in products:
-            row=await c.fetchrow("SELECT id,locked FROM products WHERE name=$1",name)
+            row=await c.fetchrow("SELECT id FROM products WHERE name=$1",name)
             if row:
-                if not row["locked"]:
-                    await c.execute("""UPDATE products SET description=$2,award=$3,category=$4,subcategory=$5,
-                      photo=COALESCE(photo,$6) WHERE id=$1""",row["id"],desc,award,cat,sub,photo)
+                await c.execute("""UPDATE products SET description=$2,award=$3,category=$4,subcategory=$5,
+                  photo=COALESCE(photo,$6) WHERE id=$1""",row["id"],desc,award,cat,sub,photo)
             else:
                 await c.execute("""INSERT INTO products(name,description,price,quantity,photo,award,category,subcategory)
                   VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",name,desc,price,qty,photo,award,cat,sub)
@@ -63,13 +64,7 @@ async def list_products(cat,sub=None):
 async def list_all_products():
     async with _pool.acquire() as c:
         rows=await c.fetch(f"""SELECT {COLS} FROM products ORDER BY
-          CASE category WHEN 'sparkling' THEN 1 WHEN 'wine' THEN 2 ELSE 3 END, subcategory NULLS LAST, name""")
-    return [tuple(r) for r in rows]
-
-async def products_without_photo():
-    async with _pool.acquire() as c:
-        rows=await c.fetch(f"""SELECT {COLS} FROM products WHERE photo IS NULL ORDER BY
-          CASE category WHEN 'sparkling' THEN 1 WHEN 'wine' THEN 2 ELSE 3 END, name""")
+          CASE category WHEN 'sparkling' THEN 1 WHEN 'wine' THEN 2 WHEN 'spirits' THEN 3 WHEN 'drinks' THEN 4 ELSE 5 END, subcategory NULLS LAST, name""")
     return [tuple(r) for r in rows]
 
 async def get_product(pid):
@@ -87,18 +82,6 @@ async def low_stock(limit=5):
         rows=await c.fetch(f"SELECT {COLS} FROM products WHERE quantity<=$1 ORDER BY quantity,name",limit)
     return [tuple(r) for r in rows]
 
-async def add_product(name,desc,price,qty,photo,award,cat,sub):
-    """Returnează ID-ul noului produs sau None dacă există deja unul cu același nume."""
-    async with _pool.acquire() as c:
-        if await c.fetchval("SELECT id FROM products WHERE LOWER(name)=LOWER($1)",name): return None
-        return await c.fetchval("""INSERT INTO products(name,description,price,quantity,photo,award,category,subcategory,locked)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,TRUE) RETURNING id""",name,desc,price,qty,photo,award,cat,sub)
-
-async def update_product_field(pid,field,value):
-    col=EDIT_FIELDS[field]
-    async with _pool.acquire() as c:
-        return await c.fetchval(f"UPDATE products SET {col}=$2,locked=TRUE WHERE id=$1 RETURNING name",pid,value)
-
 async def set_stock(pid,qty):
     async with _pool.acquire() as c: await c.execute("UPDATE products SET quantity=$2 WHERE id=$1",pid,qty)
 
@@ -112,6 +95,31 @@ async def set_price(pid,price):
 
 async def set_photo(pid,photo):
     async with _pool.acquire() as c: await c.execute("UPDATE products SET photo=$2 WHERE id=$1",pid,photo)
+
+async def add_product(name,description,price,quantity,category,subcategory=None,photo=None,award=None):
+    """Adaugă un produs din Telegram și întoarce rândul creat."""
+    async with _pool.acquire() as c:
+        r=await c.fetchrow(
+          f"INSERT INTO products(name,description,price,quantity,photo,award,category,subcategory) "
+          f"VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING {COLS}",
+          name,description,price,quantity,photo,award,category,subcategory)
+    return tuple(r) if r else None
+
+async def save_support_message(uid,username,message):
+    async with _pool.acquire() as c:
+        return await c.fetchval(
+          "INSERT INTO support_messages(user_id,username,message) VALUES($1,$2,$3) RETURNING id",
+          uid,username or "",message)
+
+async def unread_support_messages(limit=30):
+    async with _pool.acquire() as c:
+        rows=await c.fetch("""SELECT id,user_id,username,message,created_at FROM support_messages
+          WHERE replied=FALSE ORDER BY id LIMIT $1""",limit)
+    return [tuple(r) for r in rows]
+
+async def mark_support_replied(message_id):
+    async with _pool.acquire() as c:
+        return await c.execute("UPDATE support_messages SET replied=TRUE WHERE id=$1",message_id)
 
 # ---------- Comenzi ----------
 def _items(v):
