@@ -18,7 +18,34 @@ from products import PRODUCTS
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("drinkshop")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+
+
+def configured_admin_ids():
+    """Citește ID-urile administratorilor din Railway, acceptând unul sau mai multe ID-uri."""
+    raw_values = [os.environ.get("ADMIN_ID", ""), os.environ.get("ADMIN_IDS", "")]
+    result = set()
+    for raw in raw_values:
+        for part in raw.replace(";", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                value = int(part)
+                if value > 0:
+                    result.add(value)
+            except ValueError:
+                log.warning("Valoare ignorată în ADMIN_ID/ADMIN_IDS: %r", part)
+    return result
+
+
+def primary_admin_id():
+    """Primul ID configurat, folosit pentru notificările către administrator."""
+    ids = configured_admin_ids()
+    return min(ids) if ids else 0
+
+
+# Compatibilitate cu restul codului pentru trimiterea notificărilor.
+ADMIN_ID = primary_admin_id()
 
 CATEGORIES = {
     "sparkling": "🥂 SPUMANT",
@@ -47,7 +74,37 @@ def normalize_category(value: str):
 
 
 def is_admin(update: Update) -> bool:
-    return bool(ADMIN_ID and update.effective_user and update.effective_user.id == ADMIN_ID)
+    """Verifică ID-ul numeric Telegram, nu username-ul sau ID-ul conversației."""
+    user = update.effective_user
+    return bool(user and user.id in configured_admin_ids())
+
+
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Afișează ID-ul Telegram real pentru configurarea sigură a administratorului."""
+    user = update.effective_user
+    if not user:
+        await update.effective_message.reply_text("Nu am putut identifica utilizatorul Telegram.")
+        return
+    match = user.id in configured_admin_ids()
+    status = "✅ Acest cont este recunoscut ca administrator." if match else "⚠️ Acest cont NU este încă recunoscut ca administrator."
+    await update.effective_message.reply_text(
+        f"ID-ul tău Telegram este: {user.id}\n\n{status}\n"
+        "Dacă nu ești recunoscut, setează exact acest număr în Railway → Variables → ADMIN_ID, apoi repornește/redeploy botul."
+    )
+
+
+async def deny_non_admin(update: Update):
+    """Mesaj unic de diagnostic pentru orice comandă rezervată administratorului."""
+    user = update.effective_user
+    uid = user.id if user else "necunoscut"
+    log.warning("Comandă admin respinsă: telegram_user_id=%s", uid)
+    message = update.effective_message
+    if message:
+        await message.reply_text(
+            f"⛔ Comandă disponibilă doar administratorului.\n"
+            f"ID-ul contului tău Telegram: {uid}\n"
+            "Trimite /id pentru verificare și compară numărul cu ADMIN_ID din Railway."
+        )
 
 
 def stock_label(qty):
@@ -386,10 +443,11 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("Comandă disponibilă doar administratorului.")
+        await deny_non_admin(update)
         return
     await update.message.reply_text(
         "Administrare DRINKSHOP:\n"
+        "/id — afișează ID-ul contului Telegram\n"
         "/add — adaugă produs nou, pas cu pas\n"
         "/edit ID — modifică un câmp al produsului\n"
         "/delete ID — șterge produsul (cu confirmare)\n"
@@ -405,6 +463,7 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
+        await deny_non_admin(update)
         return
     context.user_data.pop("edit_product_step", None)
     context.user_data.pop("delete_product_id", None)
@@ -415,7 +474,7 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def edit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("Comandă disponibilă doar administratorului.")
+        await deny_non_admin(update)
         return
     if len(context.args) != 1:
         await update.message.reply_text("Format: /edit ID\nExemplu: /edit 12")
@@ -441,7 +500,7 @@ async def edit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("Comandă disponibilă doar administratorului.")
+        await deny_non_admin(update)
         return
     if len(context.args) != 1:
         await update.message.reply_text("Format: /delete ID\nExemplu: /delete 12")
@@ -464,7 +523,10 @@ async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def photo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update) or len(context.args) != 1:
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    if len(context.args) != 1:
         await update.message.reply_text("Format: /foto ID")
         return
     try:
@@ -481,8 +543,7 @@ async def photo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def stock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("⛔ Comandă disponibilă doar administratorului. Verifică ADMIN_ID în Railway.")
-        log.warning("/stock respins: user_id=%s ADMIN_ID=%s", update.effective_user.id if update.effective_user else None, ADMIN_ID)
+        await deny_non_admin(update)
         return
     if len(context.args) != 2:
         await update.message.reply_text("Format: /stock ID CANTITATE\nExemplu: /stock 1 25")
@@ -507,8 +568,7 @@ async def stock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("⛔ Comandă disponibilă doar administratorului. Verifică ADMIN_ID în Railway.")
-        log.warning("/price respins: user_id=%s ADMIN_ID=%s", update.effective_user.id if update.effective_user else None, ADMIN_ID)
+        await deny_non_admin(update)
         return
     if len(context.args) != 2:
         await update.message.reply_text("Format: /price ID PREȚ\nExemplu: /price 1 71")
@@ -533,7 +593,7 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def stock_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.message.reply_text("⛔ Comandă disponibilă doar administratorului. Verifică ADMIN_ID în Railway.")
+        await deny_non_admin(update)
         return
     from database import list_all_products
     products = await list_all_products()
@@ -563,6 +623,7 @@ async def stock_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
+        await deny_non_admin(update)
         return
     orders = await pending_orders()
     if not orders:
@@ -574,6 +635,7 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def messages_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
+        await deny_non_admin(update)
         return
     messages = await unread_support_messages()
     if not messages:
@@ -586,7 +648,10 @@ async def messages_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def reply_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update) or len(context.args) < 2:
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    if len(context.args) < 2:
         await update.message.reply_text("Format: /raspunde ID MESAJ")
         return
     try:
@@ -612,6 +677,7 @@ async def post_init(app):
 def main():
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("id", id_cmd))
     app.add_handler(CommandHandler("admin", admin))
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("edit", edit_cmd))
