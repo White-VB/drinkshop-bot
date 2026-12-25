@@ -25,6 +25,23 @@ async def init_db(products):
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_json JSONB")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ")
         await c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT FALSE")
+        # Corecții de date, aplicate o singură dată (modificările ulterioare cu /edit rămân).
+        await c.execute("CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY)")
+        async with c.transaction():
+            first=await c.fetchval(
+                "INSERT INTO migrations(name) VALUES('muscat_demisec') ON CONFLICT DO NOTHING RETURNING name")
+            if first:
+                old_desc="Spumant dulce și parfumat, cu bule fine. Pentru cine iubește vinurile dulci și aromate, ideal alături de prăjituri și fructe.\n🍃 Arome: struguri muscat, piersică, flori de tei, miere."
+                new_desc="Spumant demisec parfumat, cu bule fine și o dulceață moderată. Pentru cine iubește vinurile aromate, ideal alături de prăjituri și fructe.\n🍃 Arome: struguri muscat, piersică, flori de tei, miere."
+                await c.execute("""UPDATE products SET subcategory='Demisec',
+                    description=CASE WHEN description=$2 THEN $3 ELSE description END
+                    WHERE name=$1""","Vinăria din Vale Muscat",old_desc,new_desc)
+        async with c.transaction():
+            first=await c.fetchval(
+                "INSERT INTO migrations(name) VALUES('vinuri_rose') ON CONFLICT DO NOTHING RETURNING name")
+            if first:
+                await c.execute("""UPDATE products SET subcategory='Rosé'
+                    WHERE category='wine' AND name = ANY($1::text[])""",["7 Coline Rosé","Apriori Rosé Demisec"])
         # Import inițial din products.py. Produsele deja existente nu sunt suprascrise:
         # astfel modificările făcute cu /edit și ștergerile cu /delete rămân permanente.
         for name,desc,price,qty,photo,award,cat,sub in products:
@@ -172,15 +189,19 @@ async def confirm_order(oid):
             o=await c.fetchrow("SELECT id,user_id,total,items_json,status FROM orders WHERE id=$1 FOR UPDATE",oid)
             if not o: return "missing",None,[]
             if o["status"]!="nou": return "already",o,[]
-            warns=[]
-            for it in _items(o["items_json"]):
+            items=_items(o["items_json"])
+            missing=[]
+            for it in items:
                 r=await c.fetchrow("SELECT quantity FROM products WHERE id=$1 FOR UPDATE",it["id"])
-                if r is None: continue
-                if r["quantity"]<it["qty"]:
-                    warns.append(f"{it['name']}: în stoc {r['quantity']}, comandat {it['qty']}")
-                await c.execute("UPDATE products SET quantity=GREATEST(quantity-$2,0) WHERE id=$1",it["id"],it["qty"])
+                stock=r["quantity"] if r else 0
+                if stock<it["qty"]:
+                    missing.append(f"{it['name']}: în stoc {stock}, comandat {it['qty']}")
+            if missing:
+                return "nostock",o,missing
+            for it in items:
+                await c.execute("UPDATE products SET quantity=quantity-$2 WHERE id=$1",it["id"],it["qty"])
             await c.execute("UPDATE orders SET status='confirmat',confirmed_at=NOW() WHERE id=$1",oid)
-    return "ok",o,warns
+    return "ok",o,[]
 
 async def reject_order(oid):
     async with _pool.acquire() as c:
@@ -226,16 +247,23 @@ async def mark_settled(cutoff_ts):
           AND confirmed_at <= to_timestamp($1::double precision) RETURNING id""",float(cutoff_ts))
     return len(rows)
 
-async def sales_orders(days):
-    """Comenzi confirmate: days=0 -> azi (ora Moldovei), altfel ultimele N zile."""
+async def get_order(oid):
     async with _pool.acquire() as c:
-        if days<=0:
-            rows=await c.fetch("""SELECT id,items_json,total,confirmed_at FROM orders WHERE status='confirmat'
-              AND confirmed_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/Chisinau') AT TIME ZONE 'Europe/Chisinau')
-              ORDER BY confirmed_at""")
-        else:
-            rows=await c.fetch("""SELECT id,items_json,total,confirmed_at FROM orders WHERE status='confirmat'
-              AND confirmed_at >= NOW() - make_interval(days => $1) ORDER BY confirmed_at""",days)
+        r=await c.fetchrow("""SELECT id,user_id,username,status,items,total,details,created_at
+          FROM orders WHERE id=$1""",oid)
+    return dict(r) if r else None
+
+async def sales_orders(days=None):
+    """Comenzi decontate: None -> toate, 0 -> azi (ora Moldovei), altfel ultimele N zile."""
+    where="status='confirmat'"
+    args=[]
+    if days==0:
+        where+=" AND confirmed_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/Chisinau') AT TIME ZONE 'Europe/Chisinau')"
+    elif days is not None:
+        where+=" AND confirmed_at >= NOW() - make_interval(days => $1)"
+        args.append(days)
+    async with _pool.acquire() as c:
+        rows=await c.fetch(f"SELECT id,items_json,total,confirmed_at FROM orders WHERE {where} ORDER BY confirmed_at",*args)
     return [(r["id"],_items(r["items_json"]),r["total"],r["confirmed_at"]) for r in rows]
 
 async def export_orders():

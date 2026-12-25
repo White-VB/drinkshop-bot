@@ -2,8 +2,13 @@ import os
 import logging
 import unicodedata
 from decimal import Decimal
+from html import escape
+from pathlib import Path
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeChat,
+)
+from telegram.error import BadRequest
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     ContextTypes, filters,
@@ -13,7 +18,8 @@ from database import (
     init_db, list_products, list_all_products, get_product, create_order,
     set_stock, set_price, add_product, set_photo, update_product_field,
     delete_product, upsert_user, unread_support_messages, save_support_message,
-    mark_support_replied, pending_orders,
+    mark_support_replied, pending_orders, search_products, confirm_order,
+    reject_order, cancel_order, sales_orders, recent_orders, get_order, user_stats,
 )
 from products import PRODUCTS
 
@@ -29,7 +35,7 @@ CATEGORIES = {
 }
 SUBCATS = {
     "sparkling": {"Brut": "Brut", "Demisec": "Demisec", "Dulce": "Dulce"},
-    "wine": {"Alb": "Alb", "Roșu": "Roșu"},
+    "wine": {"Alb": "Alb", "Roșu": "Roșu", "Rosé": "Rosé"},
 }
 
 
@@ -57,11 +63,11 @@ def is_admin(update: Update) -> bool:
     return bool(user and user.id in configured_admin_ids())
 
 
-async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str):
+async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup=None):
     """Trimite notificarea către toți administratorii configurați, fără să blocheze fluxul."""
     for admin_id in sorted(configured_admin_ids()):
         try:
-            await context.bot.send_message(admin_id, text)
+            await context.bot.send_message(admin_id, text, reply_markup=reply_markup)
         except Exception:
             log.exception("Nu am putut trimite notificarea către admin_id=%s", admin_id)
 
@@ -80,6 +86,21 @@ def normalize_category(value: str):
         "drinks": "drinks", "bauturi": "drinks", "🥤 bauturi": "drinks",
     }
     return aliases.get(normalized)
+
+
+def normalize_subcategory(category: str, value: str):
+    """Aduce subcategoria la forma exactă din meniu (ex.: «rosu» -> «Roșu»)."""
+    def plain(text):
+        return "".join(ch for ch in unicodedata.normalize("NFD", text.strip().lower())
+                       if unicodedata.category(ch) != "Mn")
+    if not value or value.strip() == "-":
+        return None
+    for sub in SUBCATS.get(category, {}):
+        if plain(sub) == plain(value):
+            return sub
+    if category in SUBCATS:
+        raise ValueError
+    return value.strip()
 
 
 def stock_label(qty: int) -> str:
@@ -104,6 +125,7 @@ def clear_user_flows(context: ContextTypes.DEFAULT_TYPE, keep_cart: bool = True)
         "edit_product_id",
         "edit_product_field",
         "photo_product_id",
+        "awaiting_qty",
     ):
         context.user_data.pop(key, None)
     if not keep_cart:
@@ -124,6 +146,24 @@ def main_menu() -> InlineKeyboardMarkup:
     ])
 
 
+def back_button(target: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton("⬅️ Înapoi", callback_data=target)
+
+
+def list_target(cat: str, sub: str) -> str:
+    """Lista din care face parte un produs."""
+    if sub in SUBCATS.get(cat, {}):
+        return f"sub:{cat}:{sub}"
+    return f"cat:{cat}"
+
+
+def order_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Decontează", callback_data=f"adm_ok:{order_id}"),
+        InlineKeyboardButton("❌ Anulează", callback_data=f"adm_no:{order_id}"),
+    ]])
+
+
 async def send_or_edit_text(query, text: str, reply_markup=None, parse_mode=None):
     """Editează mesajul curent dacă e text; dacă e poză, trimite un mesaj nou și șterge-o."""
     if query.message and query.message.photo:
@@ -133,7 +173,26 @@ async def send_or_edit_text(query, text: str, reply_markup=None, parse_mode=None
         except Exception:
             pass
     else:
-        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        try:
+            await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+
+
+WELCOME_IMAGE = Path(__file__).with_name("welcome.png")
+
+
+async def send_home(message, context, text: str):
+    """Trimite pagina de start cu imagine; dacă imaginea lipsește, doar text."""
+    photo = context.bot_data.get("welcome_file_id")
+    try:
+        sent = await message.reply_photo(
+            photo=photo or WELCOME_IMAGE.read_bytes(), caption=text, reply_markup=main_menu())
+        context.bot_data["welcome_file_id"] = sent.photo[-1].file_id
+    except Exception:
+        log.warning("Nu am putut trimite imaginea de start.", exc_info=True)
+        await message.reply_text(text, reply_markup=main_menu())
 
 
 async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -167,19 +226,40 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if user:
         await upsert_user(user.id, user.username or "")
-    await update.message.reply_text(
+    await send_home(
+        update.message, context,
         "Bun venit la DRINKSHOP! 🍷🥂\n\n"
         "Ne bucurăm că ești aici! Alege categoria dorită și descoperă produsele disponibile.\n\n"
         "Ai o întrebare sau ai nevoie de ajutor? Ne poți scrie oricând prin butonul «Contactează administratorul».\n\n"
         "Alege o categorie:",
-        reply_markup=main_menu(),
     )
 
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     data = q.data
+
+    if data.startswith(("adm_ok:", "adm_no:")):
+        if not is_admin(update):
+            await q.answer("Doar administratorul.", show_alert=True)
+            return
+        await q.answer()
+        action, oid = data.split(":", 1)
+        do = settle_order if action == "adm_ok" else void_order
+        await q.message.reply_text(await do(context, int(oid)))
+        return
+
+    # Orice apăsare de buton închide așteptarea unui text de la client.
+    for key in ("awaiting_order_details", "awaiting_support_message", "awaiting_qty"):
+        context.user_data.pop(key, None)
+
+    # «add:» răspunde singur (un buton poate primi un singur răspuns).
+    if not data.startswith("add:"):
+        await q.answer()
+
+    # Reținem ultimul ecran, pentru «Înapoi» din coș.
+    if data == "home" or data.startswith(("cat:", "sub:", "prod:")):
+        context.user_data["last_view"] = data
 
     if data.startswith("cat:"):
         cat = data.split(":", 1)[1]
@@ -188,7 +268,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton(label, callback_data=f"sub:{cat}:{sub}")]
                 for sub, label in SUBCATS[cat].items()
             ]
-            kb.append([InlineKeyboardButton("⬅️ Meniu", callback_data="home")])
+            kb.append([back_button("home")])
             await send_or_edit_text(q, CATEGORIES[cat], reply_markup=InlineKeyboardMarkup(kb))
         else:
             await show_products(q, cat, None)
@@ -207,11 +287,13 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         _, name, desc, price, qty, photo, award, cat, sub = p
         award_line = f"{award}\n\n" if award else ""
-        caption = f"<b>{name}</b>\n\n{award_line}{desc}\n\n<b>{price} Lei</b>\n{stock_label(qty)}"
+        caption = (f"<b>{escape(name)}</b>\n\n{escape(award_line)}{escape(desc)}"
+                   f"\n\n<b>{price} Lei</b>\n{stock_label(qty)}")
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("➕ Adaugă în coș", callback_data=f"add:{pid}")],
-            [InlineKeyboardButton("🛒 Coșul meu", callback_data="cart"),
-             InlineKeyboardButton("⬅️ Înapoi la meniu", callback_data="home")],
+            [InlineKeyboardButton("➕ Adaugă în coș", callback_data=f"add:{pid}"),
+             InlineKeyboardButton("✏️ Scrie cantitatea", callback_data=f"qty:{pid}")],
+            [back_button(list_target(cat, sub)),
+             InlineKeyboardButton("🛒 Coșul meu", callback_data="cart")],
         ])
         if photo:
             try:
@@ -236,6 +318,23 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.answer("Ai adăugat deja toată cantitatea disponibilă.", show_alert=True)
         else:
             await q.answer("Produs momentan indisponibil.", show_alert=True)
+        return
+
+    if data.startswith("qty:"):
+        pid = int(data.split(":", 1)[1])
+        p = await get_product(pid)
+        if not p or p[4] <= 0:
+            await q.message.reply_text("Produs momentan indisponibil.")
+            return
+        context.user_data["awaiting_qty"] = pid
+        await q.message.reply_text(
+            f"✏️ Câte bucăți de «{p[1]}» dorești?\nScrie un număr (0 = scoate din coș).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Renunță", callback_data="qty_cancel")]]),
+        )
+        return
+
+    if data == "qty_cancel":
+        await q.edit_message_text("Cantitatea a rămas neschimbată.")
         return
 
     if data.startswith("cart_inc:"):
@@ -263,7 +362,11 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "home":
-        await send_or_edit_text(q, "Alege o categorie:", reply_markup=main_menu())
+        await send_home(q.message, context, "Alege o categorie:")
+        try:
+            await q.delete_message()
+        except Exception:
+            pass
         return
 
     if data == "cart":
@@ -283,6 +386,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• Telefon\n"
             "• Adresa / localitatea de livrare\n\n"
             "Îți vom arăta sumarul pentru confirmare înainte de procesare.",
+            reply_markup=InlineKeyboardMarkup([[back_button("cart")]]),
         )
         return
 
@@ -314,7 +418,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await notify_admins(
                 context,
                 f"🆕 COMANDĂ #{order_id}\n\n" + "\n".join(lines) +
-                f"\n\nTotal: {total} Lei\n\nDate client:\n{details}\n\nID client: {user.id}",
+                f"\n\nTotal: {total} Lei\n\nDate client:\n{details}\n\nID client: {user.id}"
+                f"\n\n/decont {order_id} sau /anuleaza {order_id}",
+                reply_markup=order_keyboard(order_id),
             )
         except Exception:
             log.exception("Eroare la salvarea/transmiterea comenzii")
@@ -341,20 +447,29 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "contact":
         context.user_data["awaiting_support_message"] = True
-        await q.message.reply_text("Scrie mesajul tău într-un singur mesaj. Îl vom transmite administratorului.")
+        await q.message.reply_text(
+            "Scrie mesajul tău într-un singur mesaj. Îl vom transmite administratorului.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Renunță", callback_data="contact_cancel")]]),
+        )
+        return
+
+    if data == "contact_cancel":
+        await q.edit_message_text("Am renunțat la mesaj.")
 
 
 async def show_products(q, cat, sub):
     products = await list_products(cat, sub)
+    back = f"cat:{cat}" if sub else "home"
     if not products:
-        await send_or_edit_text(q, "Nu sunt produse disponibile în această secțiune.", reply_markup=main_menu())
+        await send_or_edit_text(q, "Nu sunt produse disponibile în această secțiune.",
+                                reply_markup=InlineKeyboardMarkup([[back_button(back)]]))
         return
     kb = []
     for p in products:
         pid, name, desc, price, qty, photo, award, c, s = p
         kb.append([InlineKeyboardButton(f"{name} — {price} Lei · {stock_label(qty)}", callback_data=f"prod:{pid}")])
     kb.append([
-        InlineKeyboardButton("⬅️ Meniu", callback_data="home"),
+        back_button(back),
         InlineKeyboardButton("🛒 Coș", callback_data="cart"),
     ])
     await send_or_edit_text(q, "Alege produsul:", reply_markup=InlineKeyboardMarkup(kb))
@@ -362,8 +477,10 @@ async def show_products(q, cat, sub):
 
 async def show_cart(q, context):
     cart = context.user_data.get("cart", {})
+    back = context.user_data.get("last_view", "home")
+    empty_kb = InlineKeyboardMarkup([[back_button(back)]])
     if not cart:
-        await send_or_edit_text(q, "Coșul este gol.", reply_markup=main_menu())
+        await send_or_edit_text(q, "Coșul este gol.", reply_markup=empty_kb)
         return
 
     lines, kb, total = [], [], Decimal("0")
@@ -374,21 +491,23 @@ async def show_cart(q, context):
             continue
         subtotal = p[3] * qty
         total += subtotal
-        lines.append(f"• {p[1]} × {qty} = {subtotal} Lei")
+        lines.append(f"• {escape(p[1])} × {qty} = {subtotal} Lei")
+        kb.append([InlineKeyboardButton(p[1], callback_data=f"qty:{pid}")])
         kb.append([
-            InlineKeyboardButton(f"➖ {p[1][:18]}", callback_data=f"cart_dec:{pid}"),
-            InlineKeyboardButton(f"➕", callback_data=f"cart_inc:{pid}"),
+            InlineKeyboardButton("➖", callback_data=f"cart_dec:{pid}"),
+            InlineKeyboardButton(f"✏️ {qty} buc.", callback_data=f"qty:{pid}"),
+            InlineKeyboardButton("➕", callback_data=f"cart_inc:{pid}"),
         ])
 
     if not lines:
-        await send_or_edit_text(q, "Coșul este gol.", reply_markup=main_menu())
+        await send_or_edit_text(q, "Coșul este gol.", reply_markup=empty_kb)
         return
 
     kb.append([
         InlineKeyboardButton("📦 Plasează comanda", callback_data="checkout"),
         InlineKeyboardButton("🗑 Golește", callback_data="cart_clear"),
     ])
-    kb.append([InlineKeyboardButton("⬅️ Meniu", callback_data="home")])
+    kb.append([back_button(back)])
 
     await send_or_edit_text(
         q,
@@ -455,9 +574,14 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return
                 draft["category"] = category
                 context.user_data["add_product_step"] = "subcategory"
-                await msg.reply_text("6/7: Trimite subcategoria (ex.: Brut, Demisec, Dulce, Alb, Roșu) sau -.")
+                await msg.reply_text("6/7: Trimite subcategoria (ex.: Brut, Demisec, Dulce, Alb, Roșu, Rosé) sau -.")
             elif step == "subcategory":
-                draft["subcategory"] = None if value == "-" else value
+                try:
+                    draft["subcategory"] = normalize_subcategory(draft["category"], value)
+                except ValueError:
+                    options = ", ".join(SUBCATS[draft["category"]])
+                    await msg.reply_text(f"Subcategorie invalidă. Scrie: {options} sau -.")
+                    return
                 context.user_data["add_product_step"] = "award"
                 await msg.reply_text("7/7: Trimite premiul/distincția sau -.")
             elif step == "award":
@@ -526,7 +650,12 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     val = normalize_category(value)
                     if not val:
                         raise ValueError
-                elif field in ("subcategory", "award"):
+                elif field == "subcategory":
+                    product = await get_product(pid)
+                    if not product:
+                        raise ValueError
+                    val = normalize_subcategory(product[7], value)
+                elif field == "award":
                     val = None if value == "-" else value
                 else:
                     if not value:
@@ -546,6 +675,35 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 log.exception("Eroare la editarea produsului")
                 await msg.reply_text("Nu am putut modifica produsul. Verifică logurile.")
             return
+
+    if context.user_data.get("awaiting_qty"):
+        pid = context.user_data["awaiting_qty"]
+        value = (msg.text or "").strip()
+        if not (value.isascii() and value.isdigit()):
+            await msg.reply_text("Scrie doar un număr întreg, de exemplu 6.")
+            return
+        qty = int(value)
+        p = await get_product(pid)
+        cart = context.user_data.setdefault("cart", {})
+        if not p or p[4] <= 0:
+            context.user_data.pop("awaiting_qty", None)
+            await msg.reply_text("Produs momentan indisponibil.")
+            return
+        if qty > p[4]:
+            await msg.reply_text("Nu avem atâtea în stoc. Scrie un număr mai mic.")
+            return
+        context.user_data.pop("awaiting_qty", None)
+        if qty == 0:
+            cart.pop(pid, None)
+            done = f"🗑 «{p[1]}» a fost scos din coș."
+        else:
+            cart[pid] = qty
+            done = f"✅ În coș: {p[1]} × {qty}"
+        await msg.reply_text(done, reply_markup=InlineKeyboardMarkup([[
+            back_button(list_target(p[7], p[8])),
+            InlineKeyboardButton("🛒 Coșul meu", callback_data="cart"),
+        ]]))
+        return
 
     if context.user_data.get("awaiting_support_message"):
         text = (msg.text or "").strip()
@@ -614,18 +772,28 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await deny_non_admin(update)
         return
     await update.message.reply_text(
-        "Administrare DRINKSHOP:\n"
-        "/id — ID-ul contului Telegram\n"
-        "/add — adaugă produs nou\n"
-        "/edit ID — modifică un câmp\n"
-        "/delete ID — șterge produsul\n"
-        "/foto ID — actualizează fotografia\n"
+        "⚙️ ADMINISTRARE DRINKSHOP\n\n"
+        "🧾 COMENZI\n"
+        "/comenzi — comenzi noi\n"
+        "/comanda ID — detaliile unei comenzi\n"
+        "/decont ID — scade din stoc cantitățile comenzii\n"
+        "/anuleaza ID — anulează comanda (dacă era decontată, revine în stoc)\n"
+        "/vanzari — vânzări decontate (/vanzari azi, /vanzari 7)\n"
+        "/istoric — ultimele 15 comenzi\n\n"
+        "📦 PRODUSE\n"
+        "/stoc — lista produselor\n"
+        "/cauta TEXT — caută un produs\n"
         "/stock ID CANTITATE — setează stocul\n"
         "/price ID PREȚ — setează prețul\n"
-        "/comenzi — comenzi noi\n"
+        "/add — produs nou\n"
+        "/edit ID — modifică un câmp\n"
+        "/delete ID — șterge produsul\n"
+        "/foto ID — schimbă fotografia\n\n"
+        "👥 CLIENȚI\n"
         "/mesaje — mesaje necitite\n"
         "/raspunde ID MESAJ — răspunde clientului\n"
-        "/stoc — lista produselor\n"
+        "/statistici — număr de clienți\n"
+        "/id — ID-ul contului Telegram"
     )
 
 
@@ -709,6 +877,9 @@ async def stock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         await deny_non_admin(update)
         return
+    if not context.args:
+        await stock_list_cmd(update, context)
+        return
     if len(context.args) != 2:
         await update.message.reply_text("Format: /stock ID CANTITATE")
         return
@@ -748,6 +919,45 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Date invalide. Exemplu: /price 1 71")
 
 
+def missing_info(p) -> list[str]:
+    _, name, desc, price, qty, photo, award, cat, sub = p
+    missing = []
+    if not photo:
+        missing.append("poza")
+    if not (desc or "").strip():
+        missing.append("descrierea")
+    if not price or price <= 0:
+        missing.append("prețul")
+    if cat in SUBCATS and sub not in SUBCATS[cat]:
+        missing.append("subcategoria corectă")
+    return missing
+
+
+def product_block(p) -> str:
+    pid, name, desc, price, qty, photo, award, cat, sub = p
+    dot = "🔴" if qty <= 0 else "🟠" if qty <= 5 else "🟡" if qty <= 18 else "🟢"
+    info = [f"💰 {price} Lei", f"📦 {qty} buc.", "📷 are poză" if photo else "🚫 fără poză"]
+    if award:
+        info.append("🏅 premiat")
+    text = f"{dot} <b>#{pid}</b> {escape(name)}\n      " + " · ".join(info)
+    missing = missing_info(p)
+    if missing:
+        text += "\n      ⚠️ Lipsește: " + ", ".join(missing)
+    return text
+
+
+async def reply_blocks(message, blocks):
+    """Trimite blocuri de text în cât mai puține mesaje (limita Telegram: 4096)."""
+    chunk = ""
+    for block in blocks:
+        if chunk and len(chunk) + len(block) + 2 > 3800:
+            await message.reply_text(chunk, parse_mode="HTML")
+            chunk = ""
+        chunk += ("\n\n" if chunk else "") + block
+    if chunk:
+        await message.reply_text(chunk, parse_mode="HTML")
+
+
 async def stock_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         await deny_non_admin(update)
@@ -756,18 +966,206 @@ async def stock_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not products:
         await update.message.reply_text("Nu există produse în baza de date.")
         return
-    lines = [
-        f"#{p[0]} — {p[1]} | {p[3]} Lei | {p[4]} buc. ({stock_label(p[4])}) | {p[8] or p[7]}"
+    blocks = ["📋 <b>STOCUL PRODUSELOR</b>\n🟢 19+ · 🟡 6–18 · 🟠 1–5 · 🔴 epuizat"]
+    last_cat, last_group = None, None
+    for p in products:
+        cat, sub = p[7], p[8]
+        header = ""
+        if cat != last_cat:
+            header += f"━━━━ <b>{CATEGORIES.get(cat, escape(cat))}</b> ━━━━\n"
+        if (cat, sub) != last_group and sub:
+            header += f"🔹 <i>{escape(sub)}</i>\n"
+        last_cat, last_group = cat, (cat, sub)
+        blocks.append(header + product_block(p))
+    blocks.append(
+        f"📊 <b>Total:</b> {len(products)} produse, {sum(p[4] for p in products)} buc.\n"
+        f"🔴 Epuizate: {sum(p[4] <= 0 for p in products)}\n"
+        f"🟠 Stoc puțin: {sum(0 < p[4] <= 5 for p in products)}\n"
+        f"🚫 Fără poză: {sum(not p[5] for p in products)}\n"
+        f"⚠️ Cu date lipsă: {sum(bool(missing_info(p)) for p in products)}"
+    )
+    await reply_blocks(update.message, blocks)
+
+
+async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    text = " ".join(context.args).strip()
+    if not text:
+        await update.message.reply_text("Format: /cauta TEXT (ex.: /cauta muscat)")
+        return
+    products = await search_products(text)
+    if not products:
+        await update.message.reply_text("🔍 Nu am găsit niciun produs.")
+        return
+    await reply_blocks(update.message, [
+        product_block(p) + f"\n      {CATEGORIES.get(p[7], escape(p[7]))} {escape(p[8] or '')}"
         for p in products
+    ])
+
+
+async def order_id_arg(update, context, usage):
+    if len(context.args) == 1:
+        raw = context.args[0].lstrip("#")
+        if raw.isascii() and raw.isdigit() and 0 < int(raw) < 10**12:
+            return int(raw)
+    await update.message.reply_text(f"Format: {usage}")
+    return None
+
+
+async def tell_client(context, user_id, text):
+    try:
+        await context.bot.send_message(user_id, text)
+    except Exception:
+        log.warning("Nu am putut anunța clientul %s", user_id)
+
+
+async def settle_order(context, oid: int) -> str:
+    result, order, problems = await confirm_order(oid)
+    if result == "missing":
+        return f"❌ Comanda #{oid} nu există."
+    if result == "already":
+        return f"ℹ️ Comanda #{oid} are deja statutul «{order['status']}»."
+    if result == "nostock":
+        return f"⚠️ Comanda #{oid} NU a fost decontată, stoc insuficient:\n" + "\n".join(problems)
+    await tell_client(context, order["user_id"], f"✅ Comanda #{oid} a fost confirmată. Mulțumim!")
+    return f"✅ Comanda #{oid} decontată, cantitățile au fost scoase din stoc.\nTotal: {order['total']} Lei"
+
+
+async def void_order(context, oid: int) -> str:
+    order = await get_order(oid)
+    if not order:
+        return f"❌ Comanda #{oid} nu există."
+    if order["status"] == "nou":
+        user_id = await reject_order(oid)
+        if user_id is None:
+            return "Statutul s-a schimbat între timp. Încearcă din nou."
+        note = "Stocul nu fusese scăzut."
+    elif order["status"] == "confirmat":
+        result, row = await cancel_order(oid)
+        if result != "ok":
+            return f"⚠️ Comanda #{oid} nu poate fi anulată."
+        user_id = row["user_id"]
+        note = "Produsele au revenit în stoc."
+    else:
+        return f"ℹ️ Comanda #{oid} are deja statutul «{order['status']}»."
+    await tell_client(context, user_id, f"❌ Comanda #{oid} a fost anulată.")
+    return f"❌ Comanda #{oid} anulată. {note}"
+
+
+async def settle_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    oid = await order_id_arg(update, context, "/decont ID")
+    if oid:
+        await update.message.reply_text(await settle_order(context, oid))
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    if not context.args:
+        clear_user_flows(context, keep_cart=True)
+        await update.message.reply_text(
+            "Dialogul curent a fost închis.\nPentru o comandă scrie: /anuleaza ID")
+        return
+    oid = await order_id_arg(update, context, "/anuleaza ID")
+    if oid:
+        await update.message.reply_text(await void_order(context, oid))
+
+
+STATUS = {"nou": "🆕 nouă", "confirmat": "✅ decontată", "respins": "🚫 respinsă", "anulat": "❌ anulată"}
+
+
+async def order_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    oid = await order_id_arg(update, context, "/comanda ID")
+    if not oid:
+        return
+    o = await get_order(oid)
+    if not o:
+        await update.message.reply_text(f"❌ Comanda #{oid} nu există.")
+        return
+    await update.message.reply_text(
+        f"🧾 COMANDA #{oid} — {STATUS.get(o['status'], o['status'])}\n\n{o['items']}\n\n"
+        f"💰 Total: {o['total']} Lei\n👤 @{o['username'] or 'fără username'} (ID {o['user_id']})\n{o['details']}",
+        reply_markup=order_keyboard(oid) if o["status"] == "nou" else None,
+    )
+
+
+async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    orders = await recent_orders()
+    if not orders:
+        await update.message.reply_text("Încă nu există comenzi.")
+        return
+    lines = [
+        f"#{oid} · {STATUS.get(status, status)} · {total} Lei · @{username or '-'}"
+        for oid, status, total, username, created, settled in orders
     ]
-    chunk = "📋 STOCUL PRODUSELOR\n\n"
-    for line in lines:
-        if len(chunk) + len(line) + 2 > 3800:
-            await update.message.reply_text(chunk.rstrip())
-            chunk = "📋 STOCUL PRODUSELOR (continuare)\n\n"
-        chunk += line + "\n"
-    if chunk.strip():
-        await update.message.reply_text(chunk.rstrip())
+    await update.message.reply_text("🗂 ULTIMELE COMENZI\n\n" + "\n".join(lines) + "\n\nDetalii: /comanda ID")
+
+
+async def sales_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    days, title = None, "toate"
+    if context.args:
+        arg = context.args[0].lower()
+        if arg in ("azi", "0"):
+            days, title = 0, "azi"
+        elif arg.isascii() and arg.isdigit() and int(arg) <= 3650:
+            days, title = int(arg), f"ultimele {int(arg)} zile"
+        else:
+            await update.message.reply_text("Format: /vanzari, /vanzari azi sau /vanzari 7")
+            return
+    orders = await sales_orders(days)
+    if not orders:
+        await update.message.reply_text(f"Nu există vânzări decontate ({title}).")
+        return
+    sold = {}
+    total = Decimal("0")
+    for _, items, order_total, _ in orders:
+        total += order_total or 0
+        for it in items:
+            sold[it["name"]] = sold.get(it["name"], 0) + it["qty"]
+    blocks = [f"💵 <b>VÂNZĂRI — {title}</b>\n🧾 Comenzi: {len(orders)}\n"
+              f"📦 Bucăți: {sum(sold.values())}\n💰 Total: <b>{total} Lei</b>"]
+    blocks += [f"• {escape(name)} — {qty} buc."
+               for name, qty in sorted(sold.items(), key=lambda x: -x[1])]
+    await reply_blocks(update.message, blocks)
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny_non_admin(update)
+        return
+    total, buyers, repeat = await user_stats()
+    await update.message.reply_text(
+        f"👥 Utilizatori: {total}\n🛍 Au cumpărat: {buyers}\n🔁 Au cumpărat de mai multe ori: {repeat}")
+
+
+class _MenuQuery:
+    """Permite deschiderea coșului dintr-o comandă, nu doar dintr-un buton."""
+    def __init__(self, message):
+        self.message = None
+        self._message = message
+
+    async def edit_message_text(self, text, **kwargs):
+        await self._message.reply_text(text, **kwargs)
+
+
+async def cart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_user_flows(context, keep_cart=True)
+    await show_cart(_MenuQuery(update.message), context)
 
 
 async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -779,7 +1177,9 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nu există comenzi noi în așteptare.")
         return
     for oid, items, total, details in orders:
-        await update.message.reply_text(f"🆕 COMANDĂ #{oid}\n{items}\nTotal: {total} Lei\nDate client:\n{details}")
+        await update.message.reply_text(
+            f"🆕 COMANDĂ #{oid}\n{items}\nTotal: {total} Lei\nDate client:\n{details}",
+            reply_markup=order_keyboard(oid))
 
 
 async def messages_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -819,8 +1219,42 @@ async def reply_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nu am putut trimite răspunsul.")
 
 
+CLIENT_COMMANDS = [
+    ("start", "Meniul magazinului"),
+    ("cos", "Coșul meu"),
+]
+ADMIN_COMMANDS = CLIENT_COMMANDS + [
+    ("comenzi", "Comenzi noi"),
+    ("decont", "ID - scade comanda din stoc"),
+    ("anuleaza", "ID - anulează comanda"),
+    ("comanda", "ID - detalii comandă"),
+    ("vanzari", "Vânzări decontate"),
+    ("istoric", "Ultimele comenzi"),
+    ("stoc", "Lista produselor"),
+    ("cauta", "TEXT - caută produs"),
+    ("add", "Produs nou"),
+    ("edit", "ID - modifică produs"),
+    ("foto", "ID - schimbă poza"),
+    ("mesaje", "Mesaje necitite"),
+    ("statistici", "Număr de clienți"),
+    ("admin", "Toate comenzile de administrare"),
+]
+
+
 async def post_init(app):
     await init_db(PRODUCTS)
+    # Actualizează meniul «/» din Telegram (înlocuiește comenzile vechi).
+    try:
+        await app.bot.set_my_commands([BotCommand(c, d) for c, d in CLIENT_COMMANDS])
+    except Exception:
+        log.warning("Nu am putut seta meniul de comenzi.")
+    for admin_id in configured_admin_ids():
+        try:
+            await app.bot.set_my_commands(
+                [BotCommand(c, d) for c, d in ADMIN_COMMANDS],
+                scope=BotCommandScopeChat(admin_id))
+        except Exception:
+            log.warning("Nu am putut seta meniul pentru admin_id=%s", admin_id)
 
 
 def main():
@@ -831,6 +1265,9 @@ def main():
         ("foto", photo_cmd), ("stock", stock_cmd), ("price", price_cmd),
         ("stoc", stock_list_cmd), ("comenzi", orders_cmd),
         ("mesaje", messages_cmd), ("raspunde", reply_cmd),
+        ("decont", settle_cmd), ("anuleaza", cancel_cmd), ("comanda", order_cmd),
+        ("vanzari", sales_cmd), ("istoric", history_cmd), ("cauta", search_cmd),
+        ("statistici", stats_cmd), ("cos", cart_cmd),
     ]:
         app.add_handler(CommandHandler(cmd, handler))
     app.add_handler(CallbackQueryHandler(buttons))
